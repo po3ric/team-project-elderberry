@@ -1,0 +1,74 @@
+# 쿠폰 앱 DB: PostgreSQL 2개 (AZ a·c에 1개씩)
+# 이름은 Terraform cnpg.tf의 cnpg_cluster_name과 같아야 해요 (서비스 계정 = 클러스터 이름)
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: coupon-db
+  namespace: database
+spec:
+  instances: 2                         # Primary 1 + Replica 1
+  imageName: ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie   # 온프렘 replica와 같은 이미지
+
+  # 처음 만들 때 쿠폰 앱용 DB와 사용자를 함께 만듦
+  bootstrap:
+    initdb:
+      database: coupon
+      owner: coupon
+
+  storage:
+    storageClass: gp3-encrypted
+    size: 5Gi
+
+  # 두 인스턴스를 반드시 다른 AZ에 배치
+  # + 관리형 노드에만 배치 (Karpenter 노드는 정리될 수 있어서 DB를 두지 않음)
+  affinity:
+    enablePodAntiAffinity: true
+    topologyKey: topology.kubernetes.io/zone
+    podAntiAffinityType: required
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+          - matchExpressions:
+              - key: eks.amazonaws.com/nodegroup   # EKS가 관리형 노드에만 자동으로 붙이는 라벨
+                operator: Exists
+
+  # 동기 복제: Replica 1개가 받았다고 확인해야 커밋 완료
+  # preferred = Replica가 없을 때는 기다리지 않고 계속 동작 (가용성 우선)
+  postgresql:
+    synchronous:
+      method: any
+      number: 1
+      dataDurability: preferred
+
+  # 복구 엔진용 DB 계정 (비밀번호는 Secret recovery-monitor / recovery-writer, Git에 없음)
+  # monitor: 상태·복제·System Identifier 조회 / writer: recovery_check.write_probe SELECT·INSERT만
+  managed:
+    roles:
+      - name: recovery_monitor
+        ensure: present
+        login: true
+        connectionLimit: 5
+        inRoles:
+          - pg_monitor
+        passwordSecret:
+          name: recovery-monitor
+      - name: recovery_writer
+        ensure: present
+        login: true
+        connectionLimit: 5
+        passwordSecret:
+          name: recovery-writer
+
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      memory: 1Gi
+
+  # WAL을 Barman 플러그인으로 S3에 보관
+  plugins:
+    - name: barman-cloud.cloudnative-pg.io
+      isWALArchiver: true
+      parameters:
+        barmanObjectName: coupon-db-store
