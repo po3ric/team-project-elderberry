@@ -1,0 +1,61 @@
+# 5단계: Cloudflare Tunnel 커넥터 (Cloudflare 터널 이름: elderberry-onprem)
+# 왜: 온프렘은 공인 IP가 없어서 Cloudflare가 직접 들어올 수 없음.
+#     cloudflared가 온프렘 → Cloudflare 로 먼저 연결을 맺어 두면, 장애 때 그 연결로 사용자 요청이 들어옴.
+#
+# 경로: 사용자 → Cloudflare → cloudflared(이 Pod) → 같은 노드의 쿠폰 앱 (Service internalTrafficPolicy: Local)
+#
+# 적용 방법:
+#   read -rs CF_TOKEN   # Cloudflare 대시보드 > Tunnels > elderberry-onprem 의 토큰 (화면·기록에 남지 않음)
+#   kubectl -n coupon create secret generic cloudflared-token --from-literal=token="$CF_TOKEN"; unset CF_TOKEN
+#   kubectl apply -f 05-cloudflared.yaml
+#
+# Cloudflare 대시보드 > Tunnels > elderberry-onprem > 경로(게시된 애플리케이션):
+#   onprem.elderberry-coupon.com → http://coupon.coupon.svc.cluster.local:8000  (온프렘 직접 확인용)
+#   elderberry-coupon.com → http://coupon.coupon.svc.cluster.local:8000  (메인 도메인. 장애 시 메인 레코드의 대상을 이 터널로 전환, 11/24)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cloudflared
+  namespace: coupon
+spec:
+  replicas: 2                       # 같은 토큰으로 커넥터 2개 → 노드마다 1개
+  selector:
+    matchLabels: { app: cloudflared }
+  template:
+    metadata:
+      labels: { app: cloudflared }
+    spec:
+      # 노드마다 1개씩 (coupon 앱과 같은 규칙)
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          nodeTaintsPolicy: Honor
+          matchLabelKeys: ["pod-template-hash"]
+          labelSelector:
+            matchLabels: { app: cloudflared }
+      # 같은 노드의 앱이 준비된 뒤에 터널을 연결 (11/24 재부팅 테스트에서 실패 1건 발견 후 추가)
+      #   Local 정책이라 이 요청은 같은 노드의 앱으로만 감
+      initContainers:
+        - name: wait-local-app
+          image: busybox:1.37
+          command: ["sh", "-c", "until wget -q -T 2 -O /dev/null http://coupon.coupon.svc:8000/readyz; do echo waiting; sleep 2; done"]
+      containers:
+        - name: cloudflared
+          image: cloudflare/cloudflared:2026.11.1   # 버전 고정 (latest 금지)
+          args: ["tunnel", "--no-autoupdate", "--metrics", "0.0.0.0:2000", "run"]
+          env:
+            - name: TUNNEL_TOKEN
+              valueFrom:
+                secretKeyRef: { name: cloudflared-token, key: token }
+          livenessProbe:
+            httpGet: { path: /ready, port: 2000 }
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: { path: /ready, port: 2000 }
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { memory: 256Mi }
